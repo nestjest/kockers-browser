@@ -31,7 +31,9 @@ jobs:
   build-and-release:
     name: Build & Publish (Windows x64)
     runs-on: windows-latest
-    shell: pwsh
+    defaults:
+      run:
+        shell: pwsh
 
     steps:
       - name: Checkout repository
