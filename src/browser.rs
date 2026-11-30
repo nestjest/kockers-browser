@@ -6,7 +6,7 @@ use crate::{
 };
 use cef::*;
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     ptr,
     sync::{Arc, Mutex, MutexGuard},
@@ -96,7 +96,7 @@ pub struct BrowserController {
     closing_window: bool,
     close_after_reveal: Vec<u64>,
     last_saved_session: Option<storage::Session>,
-    orphan_browsers: HashSet<i32>,
+    orphan_browsers: HashMap<i32, Browser>,
     orphan_browsers_to_close: Vec<Browser>,
 }
 
@@ -131,7 +131,7 @@ impl Default for BrowserController {
             closing_window: false,
             close_after_reveal: Vec::new(),
             last_saved_session: None,
-            orphan_browsers: HashSet::new(),
+            orphan_browsers: HashMap::new(),
             orphan_browsers_to_close: Vec::new(),
         }
     }
@@ -761,6 +761,25 @@ impl BrowserController {
         Self::load_url(controller, &url);
     }
 
+    pub fn reload_extensions(controller: &SharedController) {
+        let installed = extensions::installed_extensions();
+        let mut state = lock_controller(controller);
+        state.extensions = installed;
+    }
+
+    pub fn cleanup_pending_orphans(controller: &SharedController) {
+        {
+            let mut state = lock_controller(controller);
+            let pending = state
+                .orphan_browsers
+                .drain()
+                .map(|(_, browser)| browser)
+                .collect::<Vec<_>>();
+            state.orphan_browsers_to_close.extend(pending);
+        }
+        Self::close_orphan_browsers(controller);
+    }
+
     pub fn close_orphan_browsers(controller: &SharedController) {
         let browsers = {
             let mut state = lock_controller(controller);
@@ -780,11 +799,7 @@ impl BrowserController {
     ) {
         match result {
             Ok(id) => {
-                let installed = extensions::installed_extensions();
-                {
-                    let mut state = lock_controller(controller);
-                    state.extensions = installed;
-                }
+                Self::reload_extensions(controller);
                 platform::refresh_extensions(window);
                 if platform::confirm_extension_install(window, &id) {
                     extensions::request_restart();
@@ -796,7 +811,61 @@ impl BrowserController {
     }
 
     pub fn open_extensions(controller: &SharedController) {
-        Self::new_tab(controller, "chrome://extensions", false);
+        Self::reload_extensions(controller);
+        let preferences = lock_controller(controller).preferences();
+        let url = ui::internal::InternalPage::Extensions.url_for(&preferences);
+        Self::new_tab(controller, &url, false);
+    }
+
+    pub fn remove_extension(controller: &SharedController, id: &str) {
+        Self::reload_extensions(controller);
+        let (window, extension_info) = {
+            let state = lock_controller(controller);
+            let found = state
+                .extensions
+                .iter()
+                .find(|extension| extension.id.eq_ignore_ascii_case(id))
+                .map(|extension| (extension.id.clone(), extension.name.clone()));
+            (state.window, found)
+        };
+        let Some((id, name)) = extension_info else {
+            return;
+        };
+        if !platform::confirm_extension_uninstall(window, &name) {
+            return;
+        }
+        match extensions::uninstall_extension(&id) {
+            Ok(_) => {
+                Self::reload_extensions(controller);
+                platform::refresh_extensions(window);
+                Self::open_internal_page(controller, ui::internal::InternalPage::Extensions);
+                if platform::confirm_extension_uninstall_restart(window, &name) {
+                    extensions::request_restart();
+                    platform::close_for_restart(window);
+                }
+            }
+            Err(error) => platform::show_fatal_error(&error),
+        }
+    }
+
+    pub fn install_crx_from_file(controller: &SharedController) {
+        let window = lock_controller(controller).window();
+        let Some(path) = platform::choose_crx_file(window) else {
+            return;
+        };
+        let suggested = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let window_addr = window as usize;
+        std::thread::Builder::new()
+            .name("crx-install".to_owned())
+            .spawn(move || {
+                let result = extensions::install_crx(&path, &suggested);
+                platform::post_extension_installed(window_addr as HWND, result);
+            })
+            .ok();
     }
 
     pub fn toggle_extension_pin(controller: &SharedController, id: &str) {
@@ -872,12 +941,12 @@ impl BrowserController {
     }
 
     pub fn close_requested(controller: &SharedController) -> bool {
-        let (hosts, orphans, session_to_save) = {
+        let (window, hosts, orphans, session_to_save) = {
             let mut state = lock_controller(controller);
             let session = (!state.private && !state.closing_window).then(|| state.build_session());
             state.closing_window = true;
-            state.orphan_browsers.clear();
-            let orphans = std::mem::take(&mut state.orphan_browsers_to_close);
+            let mut orphans = std::mem::take(&mut state.orphan_browsers_to_close);
+            orphans.extend(state.orphan_browsers.drain().map(|(_, browser)| browser));
             state.tabs.retain(|tab| tab.browser.is_some());
             let hosts = state
                 .tabs
@@ -887,8 +956,9 @@ impl BrowserController {
                     tab.browser.as_ref().and_then(Browser::host)
                 })
                 .collect::<Vec<_>>();
-            (hosts, orphans, session)
+            (state.window, hosts, orphans, session)
         };
+        platform::cancel_orphan_cleanup(window);
         if let Some(session) = session_to_save {
             storage::flush_async_writes();
             storage::save_session(&session);
@@ -1213,6 +1283,20 @@ impl BrowserController {
             "history/clear" => {
                 storage::clear_history_since(None);
                 Self::open_internal_page(controller, ui::internal::InternalPage::History);
+            }
+            "open/extensions" => {
+                Self::reload_extensions(controller);
+                Self::open_internal_page(controller, ui::internal::InternalPage::Extensions);
+            }
+            "extensions/pin" => {
+                Self::toggle_extension_pin(controller, &parameter("id"));
+                Self::open_internal_page(controller, ui::internal::InternalPage::Extensions);
+            }
+            "extensions/open" => Self::open_extension(controller, &parameter("id")),
+            "extensions/remove" => Self::remove_extension(controller, &parameter("id")),
+            "extensions/install-crx" => Self::install_crx_from_file(controller),
+            "extensions/store" => {
+                Self::new_tab(controller, "https://chromewebstore.google.com/", false);
             }
             _ => {}
         }
@@ -1915,6 +1999,7 @@ wrap_life_span_handler! {
                 if handle.is_null() {
                     return;
                 }
+                platform::cloak_orphan_window(handle, window);
                 let url = browser
                     .as_ref()
                     .and_then(|browser| browser.main_frame())
@@ -1939,14 +2024,43 @@ wrap_life_span_handler! {
                             platform::post_close_orphans(window);
                         }
                     }
-                } else if (url.is_empty() || url == "about:blank")
-                    && let Some(id) = browser_id(browser)
-                {
-                    let mut state = lock_controller(&self.controller);
-                    if !state.closing_window {
-                        state.orphan_browsers.insert(id);
+                } else if url.is_empty() || url == "about:blank" {
+                    if let Some(browser) = browser {
+                        let id = browser.identifier();
+                        let scheduled = {
+                            let mut state = lock_controller(&self.controller);
+                            if state.closing_window {
+                                false
+                            } else {
+                                state.orphan_browsers.insert(id, browser.clone());
+                                true
+                            }
+                        };
+                        if scheduled {
+                            platform::schedule_orphan_cleanup(window, 250);
+                        }
+                    }
+                } else {
+                    if url.starts_with("chrome://extensions") {
+                        BrowserController::open_extensions(&self.controller);
+                    }
+                    if let Some(browser) = browser {
+                        let queued = {
+                            let mut state = lock_controller(&self.controller);
+                            if state.closing_window {
+                                false
+                            } else {
+                                state.orphan_browsers_to_close.push(browser.clone());
+                                true
+                            }
+                        };
+                        if queued {
+                            platform::post_close_orphans(window);
+                        }
                     }
                 }
+                BrowserController::reload_extensions(&self.controller);
+                platform::refresh_extensions(window);
                 return;
             }
             let created = lock_controller(&self.controller).on_after_created(browser);
@@ -2012,6 +2126,8 @@ wrap_life_span_handler! {
                 if internal {
                     BrowserController::handle_internal_action(&self.controller, &url);
                 }
+            } else if url.starts_with("chrome://extensions") {
+                BrowserController::open_extensions(&self.controller);
             } else if url.starts_with("https://")
                 || url.starts_with("http://")
                 || url.starts_with("chrome-extension://")
@@ -2229,25 +2345,41 @@ wrap_request_handler! {
             let url = request
                 .map(|request| CefString::from(&request.url()).to_string())
                 .unwrap_or_default();
-            let orphan_window = browser.as_ref().and_then(|browser| {
+            let orphan_action = browser.as_ref().and_then(|browser| {
                 let id = browser.identifier();
                 let mut state = lock_controller(&self.controller);
-                if !state.closing_window
-                    && state.orphan_browsers.contains(&id)
-                    && (url.starts_with("https://")
-                        || url.starts_with("http://")
-                        || url.starts_with("chrome-extension://"))
-                {
-                    state.orphan_browsers.remove(&id);
-                    state.orphan_browsers_to_close.push((*browser).clone());
-                    Some(state.window)
-                } else {
-                    None
+                if state.closing_window || !state.orphan_browsers.contains_key(&id) {
+                    return None;
                 }
+                if url.is_empty() || url == "about:blank" {
+                    return Some(None);
+                }
+                let orphan = state.orphan_browsers.remove(&id)?;
+                let empty = state.orphan_browsers.is_empty();
+                state.orphan_browsers_to_close.push(orphan.clone());
+                Some(Some((orphan, state.window, empty)))
             });
-            if let Some(window) = orphan_window {
-                BrowserController::new_tab(&self.controller, &url, false);
+            if let Some(action) = orphan_action {
+                let Some((orphan, window, empty)) = action else {
+                    return 0;
+                };
+                let handle = orphan
+                    .host()
+                    .map(|host| host.window_handle().0.cast::<std::ffi::c_void>())
+                    .unwrap_or(ptr::null_mut());
+                platform::cloak_orphan_window(handle, window);
+                if empty {
+                    platform::cancel_orphan_cleanup(window);
+                }
                 platform::post_close_orphans(window);
+                if url.starts_with("https://")
+                    || url.starts_with("http://")
+                    || url.starts_with("chrome-extension://")
+                {
+                    BrowserController::new_tab(&self.controller, &url, false);
+                } else if url.starts_with("chrome://extensions") {
+                    BrowserController::open_extensions(&self.controller);
+                }
                 return 1;
             }
             if ui::internal::is_action_url(&url) {
@@ -2259,6 +2391,14 @@ wrap_request_handler! {
                 }
                 return 1;
             }
+            if url.starts_with("chrome://extensions") {
+                BrowserController::reload_extensions(&self.controller);
+                BrowserController::open_internal_page(
+                    &self.controller,
+                    ui::internal::InternalPage::Extensions,
+                );
+                return 1;
+            }
             let allowed = [
                 "http://",
                 "https://",
@@ -2266,7 +2406,6 @@ wrap_request_handler! {
                 "about:",
                 "blob:",
                 "devtools://",
-                "chrome://extensions",
                 "chrome-extension://",
             ]
                 .iter()
@@ -2292,15 +2431,28 @@ wrap_request_handler! {
                 }
                 return 1;
             }
-            if matches!(target_disposition, WindowOpenDisposition::NEW_FOREGROUND_TAB | WindowOpenDisposition::NEW_BACKGROUND_TAB | WindowOpenDisposition::NEW_POPUP | WindowOpenDisposition::NEW_WINDOW) {
-                if user_gesture != 0 {
-                    let url = target_url.map(CefString::to_string).unwrap_or_default();
-                    if url.starts_with("https://")
+            if url.starts_with("chrome://extensions") {
+                BrowserController::open_extensions(&self.controller);
+                return 1;
+            }
+            if matches!(
+                target_disposition,
+                WindowOpenDisposition::NEW_FOREGROUND_TAB
+                    | WindowOpenDisposition::NEW_BACKGROUND_TAB
+                    | WindowOpenDisposition::NEW_POPUP
+                    | WindowOpenDisposition::NEW_WINDOW
+                    | WindowOpenDisposition::SINGLETON_TAB
+            ) {
+                if (user_gesture != 0 || url.starts_with("chrome-extension://"))
+                    && (url.starts_with("https://")
                         || url.starts_with("http://")
-                        || url.starts_with("chrome-extension://")
-                    {
-                        BrowserController::new_tab(&self.controller, &url, target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB);
-                    }
+                        || url.starts_with("chrome-extension://"))
+                {
+                    BrowserController::new_tab(
+                        &self.controller,
+                        &url,
+                        target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB,
+                    );
                 }
                 return 1;
             }
@@ -2311,7 +2463,6 @@ wrap_request_handler! {
                 "about:",
                 "blob:",
                 "devtools://",
-                "chrome://extensions",
                 "chrome-extension://",
             ]
                 .iter()
@@ -2443,6 +2594,7 @@ mod tests {
             pages::error_page_url("https://example.com", "Ошибка", None),
             ui::internal::InternalPage::Profile.url(),
             ui::internal::InternalPage::Settings(ui::internal::Section::Appearance).url(),
+            ui::internal::InternalPage::Extensions.url(),
             ui::internal::InternalPage::History.url(),
         ];
         assert!(page_urls.iter().all(|url| pages::is_internal_page_url(url)));

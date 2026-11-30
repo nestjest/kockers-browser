@@ -1,4 +1,4 @@
-pub const APP_VERSION: &str = "0.2.5.0";
+pub const APP_VERSION: &str = "0.2.5.1";
 
 #[cfg(target_os = "windows")]
 mod app;
@@ -39,4 +39,15 @@ pub unsafe extern "C" fn RunWinMain(
     };
 
     app::run(args.as_main_args(), &command_line, sandbox_info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::APP_VERSION;
+
+    #[test]
+    fn app_version_matches_release_version() {
+        assert_eq!(APP_VERSION, "0.2.5.1");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.5+hotfix.1");
+    }
 }

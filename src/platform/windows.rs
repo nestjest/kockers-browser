@@ -77,6 +77,9 @@ const TAB_LIGHT_ICON_ID: usize = 3;
 const UPDATE_TIMER: usize = 2;
 const REVEAL_TIMER: usize = 3;
 const FAVICON_TIMER: usize = 4;
+const ORPHAN_CLEANUP_TIMER: usize = 5;
+const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
+const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
 const WM_CLOSE_TAB: u32 = WM_APP + 1;
 const WM_FINALIZE_TAB: u32 = WM_APP + 2;
 const WM_DESTROY_TAB: u32 = WM_APP + 3;
@@ -894,6 +897,7 @@ impl NativeUi {
     }
 
     fn toggle_extensions(&mut self) {
+        BrowserController::reload_extensions(&self.controller);
         self.extensions = lock_controller(&self.controller).extensions_snapshot();
         self.toggle_panel(PanelKind::Extensions);
     }
@@ -1484,7 +1488,6 @@ pub(crate) fn apply_browser_visibility(
                     content_height,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
-                ShowWindow(*active_handle, SW_SHOW);
             } else {
                 SetWindowPos(
                     *active_handle,
@@ -1522,6 +1525,54 @@ pub(crate) fn cancel_reveal(window: HWND) {
 
 pub(crate) fn schedule_favicon_refresh(window: HWND) {
     unsafe { SetTimer(window, FAVICON_TIMER, 100, None) };
+}
+
+pub(crate) fn cloak_orphan_window(child_or_handle: HWND, main_window: HWND) {
+    if child_or_handle.is_null() {
+        return;
+    }
+    unsafe {
+        let ancestor = GetAncestor(child_or_handle, GA_ROOT);
+        let root = if ancestor.is_null() {
+            child_or_handle
+        } else {
+            ancestor
+        };
+        if root.is_null() || root == main_window {
+            return;
+        }
+        let had_focus = GetForegroundWindow() == root;
+        let ex_style = GetWindowLongPtrW(root, GWL_EXSTYLE) as u32;
+        let updated_style =
+            (ex_style | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & !WS_EX_APPWINDOW;
+        SetWindowLongPtrW(root, GWL_EXSTYLE, updated_style as isize);
+        SetLayeredWindowAttributes(root, 0, 0, LWA_ALPHA);
+        ShowWindow(root, SW_HIDE);
+        SetWindowPos(
+            root,
+            HWND_BOTTOM,
+            -32000,
+            -32000,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_NOOWNERZORDER,
+        );
+        if had_focus && !main_window.is_null() {
+            SetForegroundWindow(main_window);
+        }
+    }
+}
+
+pub(crate) fn schedule_orphan_cleanup(window: HWND, delay_ms: u32) {
+    if !window.is_null() {
+        unsafe { SetTimer(window, ORPHAN_CLEANUP_TIMER, delay_ms, None) };
+    }
+}
+
+pub(crate) fn cancel_orphan_cleanup(window: HWND) {
+    if !window.is_null() {
+        unsafe { KillTimer(window, ORPHAN_CLEANUP_TIMER) };
+    }
 }
 
 pub(crate) fn stage_browser(window: HWND, browser: HWND) {
@@ -1567,6 +1618,9 @@ pub fn update_address(window: HWND, url: &str) {
 }
 
 pub fn update_title(window: HWND, title: &str) {
+    if window.is_null() || window_text(window) == title {
+        return;
+    }
     set_window_text(window, title);
 }
 
@@ -1601,6 +1655,54 @@ pub(crate) fn confirm_extension_install(window: HWND, id: &str) -> bool {
         "KOCKERS — Install extension"
     } else {
         "KOCKERS — установка расширения"
+    };
+    unsafe {
+        MessageBoxW(
+            window,
+            wide(&message).as_ptr(),
+            wide(caption).as_ptr(),
+            MB_YESNO | MB_ICONQUESTION,
+        ) == IDYES
+    }
+}
+
+pub(crate) fn confirm_extension_uninstall(window: HWND, name: &str) -> bool {
+    let english = ui_mut(window).is_some_and(|ui| ui.english);
+    let message = if english {
+        format!("Remove extension \"{name}\" from Kockers?")
+    } else {
+        format!("Удалить расширение «{name}» из Kockers?")
+    };
+    let caption = if english {
+        "KOCKERS — Remove extension"
+    } else {
+        "KOCKERS — удаление расширения"
+    };
+    unsafe {
+        MessageBoxW(
+            window,
+            wide(&message).as_ptr(),
+            wide(caption).as_ptr(),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        ) == IDYES
+    }
+}
+
+pub(crate) fn confirm_extension_uninstall_restart(window: HWND, name: &str) -> bool {
+    let english = ui_mut(window).is_some_and(|ui| ui.english);
+    let message = if english {
+        format!(
+            "Extension \"{name}\" was removed. Restart Kockers now to completely unload it?"
+        )
+    } else {
+        format!(
+            "Расширение «{name}» удалено. Перезапустить Kockers сейчас, чтобы полностью выгрузить его?"
+        )
+    };
+    let caption = if english {
+        "KOCKERS — Restart required"
+    } else {
+        "KOCKERS — требуется перезапуск"
     };
     unsafe {
         MessageBoxW(
@@ -1751,6 +1853,16 @@ pub fn choose_image(window: HWND) -> Option<PathBuf> {
         "",
         false,
     )
+}
+
+pub fn choose_crx_file(window: HWND) -> Option<PathBuf> {
+    let english = ui_mut(window).is_some_and(|ui| ui.english);
+    let filter = if english {
+        "Chrome Extensions (*.crx)\0*.crx\0All Files\0*.*\0"
+    } else {
+        "Расширения Chrome (*.crx)\0*.crx\0Все файлы\0*.*\0"
+    };
+    choose_file(window, filter, "", false)
 }
 
 pub fn import_config(window: HWND) -> Option<String> {
@@ -1982,6 +2094,26 @@ pub(crate) fn confirm_permission(window: HWND, origin: &str, subject: &str) -> b
     }
 }
 
+unsafe fn def_window_proc_without_nc_paint(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        let style = GetWindowLongPtrW(window, GWL_STYLE);
+        let visible = (style as u32 & WS_VISIBLE) != 0;
+        if visible {
+            SetWindowLongPtrW(window, GWL_STYLE, (style as u32 & !WS_VISIBLE) as isize);
+        }
+        let result = DefWindowProcW(window, message, wparam, lparam);
+        if visible {
+            SetWindowLongPtrW(window, GWL_STYLE, style);
+        }
+        result
+    }
+}
+
 unsafe extern "system" fn window_proc(
     window: HWND,
     message: u32,
@@ -1996,28 +2128,32 @@ unsafe extern "system" fn window_proc(
                 return 1;
             }
             WM_NCCALCSIZE => {
-                if wparam != 0 {
-                    if IsZoomed(window) != 0 && !ui_mut(window).is_some_and(|ui| ui.fullscreen) {
-                        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
-                        let mut monitor_info = MONITORINFO {
-                            cbSize: mem::size_of::<MONITORINFO>() as u32,
-                            ..Default::default()
-                        };
-                        if GetMonitorInfoW(monitor, &mut monitor_info) != 0 {
-                            let mut work = monitor_info.rcWork;
-                            adjust_for_autohide_taskbar(&mut work, &monitor_info.rcMonitor);
-                            let params = &mut *(lparam as *mut NCCALCSIZE_PARAMS);
-                            params.rgrc[0] = work;
-                        }
+                if wparam != 0
+                    && IsZoomed(window) != 0
+                    && !ui_mut(window).is_some_and(|ui| ui.fullscreen)
+                {
+                    let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+                    let mut monitor_info = MONITORINFO {
+                        cbSize: mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(monitor, &mut monitor_info) != 0 {
+                        let mut work = monitor_info.rcWork;
+                        adjust_for_autohide_taskbar(&mut work, &monitor_info.rcMonitor);
+                        let params = &mut *(lparam as *mut NCCALCSIZE_PARAMS);
+                        params.rgrc[0] = work;
                     }
-                    return 0;
                 }
+                return 0;
             }
             WM_NCHITTEST => return non_client_hit_test(window, lparam),
-            WM_NCPAINT => return 0,
+            WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => return 0,
+            WM_SETTEXT | WM_SETICON => {
+                return def_window_proc_without_nc_paint(window, message, wparam, lparam);
+            }
             WM_NCACTIVATE => {
                 if IsIconic(window) != 0 {
-                    return DefWindowProcW(window, message, wparam, lparam);
+                    return DefWindowProcW(window, message, wparam, -1);
                 }
                 return 1;
             }
@@ -2148,6 +2284,14 @@ unsafe extern "system" fn window_proc(
                 let controller = ui_mut(window).map(|ui| ui.controller.clone());
                 if let Some(controller) = controller {
                     BrowserController::reveal_active_tab(&controller);
+                }
+                return 0;
+            }
+            WM_TIMER if wparam == ORPHAN_CLEANUP_TIMER => {
+                KillTimer(window, ORPHAN_CLEANUP_TIMER);
+                let controller = ui_mut(window).map(|ui| ui.controller.clone());
+                if let Some(controller) = controller {
+                    BrowserController::cleanup_pending_orphans(&controller);
                 }
                 return 0;
             }

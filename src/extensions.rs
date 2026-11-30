@@ -6,7 +6,7 @@ use std::{
     process::Command,
     ptr,
     sync::{
-        Mutex,
+        LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -17,6 +17,8 @@ const MAX_JSON_DEPTH: usize = 128;
 static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
 static INSTALL_LOCK: Mutex<()> = Mutex::new(());
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
+static PENDING_REMOVALS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 
 struct StagingDirGuard(PathBuf);
 
@@ -432,7 +434,7 @@ fn format_json_string(value: &str, out: &mut String) {
     out.push('"');
 }
 
-fn encode_base64(bytes: &[u8]) -> String {
+pub(crate) fn encode_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -460,28 +462,141 @@ fn encode_base64(bytes: &[u8]) -> String {
 pub struct ExtensionInfo {
     pub id: String,
     pub name: String,
+    pub version: Option<String>,
+    pub description: Option<String>,
     pub pinned: bool,
     pub popup_url: Option<String>,
     pub options_url: Option<String>,
     pub icon_path: Option<PathBuf>,
 }
 
-pub fn installed_extensions() -> Vec<ExtensionInfo> {
-    let Some(root) = crate::storage::data_dir().map(|path| path.join("Extensions")) else {
-        return Vec::new();
-    };
-    let pinned = read_pinned(&root);
-    let mut extensions = fs::read_dir(&root)
-        .ok()
-        .into_iter()
+fn extension_roots(data_dir: &Path) -> (PathBuf, PathBuf) {
+    (
+        data_dir.join("Extensions"),
+        data_dir.join("CEF").join("Default").join("Extensions"),
+    )
+}
+
+fn pending_removals_snapshot() -> HashSet<String> {
+    PENDING_REMOVALS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+fn exact_extension_id(name: &str) -> Option<String> {
+    (name.len() == 32)
+        .then(|| extension_id(name))
         .flatten()
+}
+
+fn parse_version_segments(name: &str) -> Option<Vec<u64>> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for part in name.split(['.', '_']) {
+        if part.is_empty() {
+            return None;
+        }
+        segments.push(part.parse::<u64>().ok()?);
+    }
+    (!segments.is_empty()).then_some(segments)
+}
+
+fn latest_version_dir(ext_root: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(ext_root).ok()?;
+    let mut candidates = entries
         .filter_map(Result::ok)
         .filter_map(|entry| {
-            let id = entry.file_name().to_str()?.to_ascii_lowercase();
-            extension_id(&id)?;
-            read_extension(&entry.path(), &id, pinned.contains(&id))
+            let path = entry.path();
+            if !path.is_dir() || !path.join("manifest.json").is_file() {
+                return None;
+            }
+            let name = entry.file_name().to_str()?.to_owned();
+            let segments = parse_version_segments(&name)?;
+            Some((segments, name, path))
         })
         .collect::<Vec<_>>();
+    candidates.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    candidates.pop().map(|(_, _, path)| path)
+}
+
+fn component_extension_ids(preferences_path: &Path) -> HashSet<String> {
+    let Some(preferences) = read_json(preferences_path) else {
+        return HashSet::new();
+    };
+    let Some(settings) = preferences
+        .get("extensions")
+        .and_then(JsonValue::as_object)
+        .and_then(|extensions| extensions.get("settings"))
+        .and_then(JsonValue::as_object)
+    else {
+        return HashSet::new();
+    };
+    settings
+        .iter()
+        .filter_map(|(id, entry)| {
+            let location = entry
+                .as_object()?
+                .get("location")
+                .and_then(JsonValue::as_i64)?;
+            matches!(location, 5 | 10).then(|| id.to_ascii_lowercase())
+        })
+        .collect()
+}
+
+fn scan_extensions_in(
+    managed_root: &Path,
+    profile_root: Option<&Path>,
+    pinned: &HashSet<String>,
+    pending_removals: &HashSet<String>,
+) -> Vec<ExtensionInfo> {
+    let mut extensions = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Ok(entries) = fs::read_dir(managed_root) {
+        for entry in entries.filter_map(Result::ok) {
+            let Some(id) = entry.file_name().to_str().and_then(exact_extension_id) else {
+                continue;
+            };
+            if pending_removals.contains(&id) || seen.contains(&id) {
+                continue;
+            }
+            if let Some(info) = read_extension(&entry.path(), &id, pinned.contains(&id)) {
+                seen.insert(id);
+                extensions.push(info);
+            }
+        }
+    }
+
+    if let Some(profile_root) = profile_root
+        && let Ok(entries) = fs::read_dir(profile_root)
+    {
+        let component_ids = profile_root
+            .parent()
+            .map(|dir| component_extension_ids(&dir.join("Preferences")))
+            .unwrap_or_default();
+        for entry in entries.filter_map(Result::ok) {
+            let Some(id) = entry.file_name().to_str().and_then(exact_extension_id) else {
+                continue;
+            };
+            if pending_removals.contains(&id)
+                || component_ids.contains(&id)
+                || seen.contains(&id)
+            {
+                continue;
+            }
+            let Some(version_dir) = latest_version_dir(&entry.path()) else {
+                continue;
+            };
+            if let Some(info) = read_extension(&version_dir, &id, pinned.contains(&id)) {
+                seen.insert(id);
+                extensions.push(info);
+            }
+        }
+    }
+
     extensions.sort_by(|left, right| {
         left.name
             .to_lowercase()
@@ -491,29 +606,135 @@ pub fn installed_extensions() -> Vec<ExtensionInfo> {
     extensions
 }
 
-pub fn set_pinned(id: &str, pinned: bool) -> Result<(), String> {
-    let root = crate::storage::data_dir()
-        .ok_or_else(|| "Каталог данных недоступен.".to_owned())?
-        .join("Extensions");
-    if extension_id(id).is_none() || !root.join(id).join("manifest.json").is_file() {
-        return Err("Расширение не установлено.".to_owned());
-    }
-    let mut ids = read_pinned(&root);
-    if pinned {
-        ids.insert(id.to_owned());
-    } else {
-        ids.remove(id);
-    }
-    fs::create_dir_all(&root).map_err(|error| error.to_string())?;
-    let mut ids = ids.into_iter().collect::<Vec<_>>();
-    ids.sort();
-    let contents = if ids.is_empty() {
+pub fn installed_extensions() -> Vec<ExtensionInfo> {
+    let Some(data_dir) = crate::storage::data_dir() else {
+        return Vec::new();
+    };
+    let (managed_root, profile_root) = extension_roots(&data_dir);
+    let pinned = read_pinned(&managed_root);
+    let pending_removals = pending_removals_snapshot();
+    scan_extensions_in(&managed_root, Some(&profile_root), &pinned, &pending_removals)
+}
+
+fn extension_exists_in(
+    managed_root: &Path,
+    profile_root: Option<&Path>,
+    id: &str,
+) -> bool {
+    managed_root.join(id).join("manifest.json").is_file()
+        || profile_root.is_some_and(|root| latest_version_dir(&root.join(id)).is_some())
+}
+
+fn write_pinned(root: &Path, ids: &HashSet<String>) -> Result<(), String> {
+    fs::create_dir_all(root).map_err(|error| error.to_string())?;
+    let mut sorted = ids.iter().cloned().collect::<Vec<_>>();
+    sorted.sort();
+    let contents = if sorted.is_empty() {
         String::new()
     } else {
-        format!("{}\n", ids.join("\n"))
+        format!("{}\n", sorted.join("\n"))
     };
     fs::write(root.join("pinned.txt"), contents)
         .map_err(|error| format!("Не удалось сохранить закрепления расширений: {error}"))
+}
+
+fn set_pinned_in(
+    managed_root: &Path,
+    profile_root: Option<&Path>,
+    pending_removals: &HashSet<String>,
+    id: &str,
+    pinned: bool,
+) -> Result<(), String> {
+    let Some(id) = exact_extension_id(id) else {
+        return Err("Расширение не установлено.".to_owned());
+    };
+    if pending_removals.contains(&id) || !extension_exists_in(managed_root, profile_root, &id) {
+        return Err("Расширение не установлено.".to_owned());
+    }
+    let mut ids = read_pinned(managed_root);
+    if pinned {
+        ids.insert(id);
+    } else {
+        ids.remove(&id);
+    }
+    write_pinned(managed_root, &ids)
+}
+
+pub fn set_pinned(id: &str, pinned: bool) -> Result<(), String> {
+    let data_dir =
+        crate::storage::data_dir().ok_or_else(|| "Каталог данных недоступен.".to_owned())?;
+    let (managed_root, profile_root) = extension_roots(&data_dir);
+    let pending = pending_removals_snapshot();
+    set_pinned_in(&managed_root, Some(&profile_root), &pending, id, pinned)
+}
+
+fn uninstall_extension_in(
+    managed_root: &Path,
+    profile_root: Option<&Path>,
+    id: &str,
+    pending_removals: &mut HashSet<String>,
+) -> Result<bool, String> {
+    let Some(id) = exact_extension_id(id) else {
+        return Err("Некорректный идентификатор расширения.".to_owned());
+    };
+    let managed_dir = managed_root.join(&id);
+    let profile_dir = profile_root.map(|root| root.join(&id));
+    if !managed_dir.exists() && !profile_dir.as_ref().is_some_and(|dir| dir.exists()) {
+        return Err("Расширение не найдено.".to_owned());
+    }
+    let pinned_path = managed_root.join("pinned.txt");
+    if pinned_path.is_file() {
+        let mut ids = read_pinned(managed_root);
+        if ids.remove(&id) {
+            write_pinned(managed_root, &ids)?;
+        }
+    }
+    if managed_dir.exists() {
+        let _ = fs::remove_dir_all(&managed_dir);
+    }
+    pending_removals.insert(id);
+    Ok(true)
+}
+
+pub fn uninstall_extension(id: &str) -> Result<bool, String> {
+    let data_dir =
+        crate::storage::data_dir().ok_or_else(|| "Каталог данных недоступен.".to_owned())?;
+    let (managed_root, profile_root) = extension_roots(&data_dir);
+    let mut pending = PENDING_REMOVALS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    uninstall_extension_in(&managed_root, Some(&profile_root), id, &mut pending)
+}
+
+fn apply_pending_removals_in(
+    managed_root: &Path,
+    profile_root: Option<&Path>,
+    pending_removals: &mut HashSet<String>,
+) {
+    let ids = std::mem::take(pending_removals);
+    for id in ids {
+        let managed_dir = managed_root.join(&id);
+        if managed_dir.exists() {
+            let _ = fs::remove_dir_all(&managed_dir);
+        }
+        if let Some(profile_root) = profile_root {
+            let profile_dir = profile_root.join(&id);
+            if profile_dir.exists() {
+                let _ = fs::remove_dir_all(&profile_dir);
+            }
+        }
+    }
+}
+
+pub fn apply_pending_removals() {
+    let Some(data_dir) = crate::storage::data_dir() else {
+        return;
+    };
+    let (managed_root, profile_root) = extension_roots(&data_dir);
+    let mut pending = PENDING_REMOVALS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    apply_pending_removals_in(&managed_root, Some(&profile_root), &mut pending);
 }
 
 fn read_pinned(root: &Path) -> HashSet<String> {
@@ -521,13 +742,15 @@ fn read_pinned(root: &Path) -> HashSet<String> {
         .unwrap_or_default()
         .lines()
         .map(str::trim)
-        .filter_map(extension_id)
+        .filter_map(exact_extension_id)
         .collect()
 }
 
 fn read_extension(root: &Path, id: &str, pinned: bool) -> Option<ExtensionInfo> {
     let manifest = read_json(&root.join("manifest.json"))?;
     let name = localized_name(root, &manifest);
+    let version = non_empty_string(&manifest, "version");
+    let description = localized_manifest_text(root, &manifest, "description");
     let action = manifest
         .get("action")
         .and_then(JsonValue::as_object)
@@ -562,6 +785,8 @@ fn read_extension(root: &Path, id: &str, pinned: bool) -> Option<ExtensionInfo> 
     Some(ExtensionInfo {
         id: id.to_owned(),
         name,
+        version,
+        description,
         pinned,
         popup_url: popup,
         options_url: options,
@@ -591,6 +816,21 @@ fn is_valid_extension_dir(path: &Path) -> bool {
         .and_then(JsonValue::as_i64)
         .is_some_and(|version| matches!(version, 2 | 3));
     valid_version && non_empty_string(&manifest, "name").is_some()
+}
+
+fn localized_manifest_text(root: &Path, manifest: &JsonObject, key: &str) -> Option<String> {
+    let raw = non_empty_string(manifest, key)?;
+    let default_locale = non_empty_string(manifest, "default_locale");
+    let current_locale = crate::storage::load_preferences().language.as_str();
+    localized_manifest_text_with(
+        &raw,
+        default_locale.as_deref(),
+        current_locale,
+        |locale, message_key| {
+            let path = safe_resource_path(root, &format!("_locales/{locale}/messages.json"))?;
+            localized_message(&path, message_key)
+        },
+    )
 }
 
 fn localized_name(root: &Path, manifest: &JsonObject) -> String {
@@ -630,23 +870,40 @@ fn read_nested_message<'a, P, C>(
     read_message(&entry)
 }
 
+fn localized_manifest_text_with(
+    raw: &str,
+    default_locale: Option<&str>,
+    current_locale: &str,
+    mut read_message: impl FnMut(&str, &str) -> Option<String>,
+) -> Option<String> {
+    if let Some(key) = raw
+        .strip_prefix("__MSG_")
+        .and_then(|value| value.strip_suffix("__"))
+    {
+        for locale in locale_candidates(current_locale, default_locale) {
+            if let Some(localized) = read_message(&locale, key)
+                && !localized.trim().is_empty()
+            {
+                return Some(localized);
+            }
+        }
+        None
+    } else {
+        (!raw.trim().is_empty()).then(|| raw.to_owned())
+    }
+}
+
 fn localized_name_with(
     name: &str,
     default_locale: Option<&str>,
     current_locale: &str,
     short_name: Option<&str>,
-    mut read_message: impl FnMut(&str, &str) -> Option<String>,
+    read_message: impl FnMut(&str, &str) -> Option<String>,
 ) -> String {
-    let Some(key) = name
-        .strip_prefix("__MSG_")
-        .and_then(|name| name.strip_suffix("__"))
-    else {
-        return name.to_owned();
-    };
-    for locale in locale_candidates(current_locale, default_locale) {
-        if let Some(localized) = read_message(&locale, key) {
-            return localized;
-        }
+    if let Some(localized) =
+        localized_manifest_text_with(name, default_locale, current_locale, read_message)
+    {
+        return localized;
     }
     short_name
         .filter(|name| {
@@ -724,14 +981,15 @@ pub fn configure_command_line(command_line: &CommandLine) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
+    let pending = pending_removals_snapshot();
     let mut paths = entries
         .filter_map(Result::ok)
         .filter(|entry| {
             entry
                 .file_name()
                 .to_str()
-                .and_then(extension_id)
-                .is_some()
+                .and_then(exact_extension_id)
+                .is_some_and(|id| !pending.contains(&id))
         })
         .map(|entry| entry.path())
         .filter(|path| is_valid_extension_dir(path))
@@ -763,19 +1021,17 @@ pub fn install_crx(path: &Path, suggested_name: &str) -> Result<String, String> 
     let _install_guard = INSTALL_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let id = extension_id(suggested_name)
-        .or_else(|| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .and_then(extension_id)
-        })
-        .ok_or_else(|| "Не удалось определить идентификатор расширения.".to_owned())?;
+    let expected_id = extension_id(suggested_name).or_else(|| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .and_then(extension_id)
+    });
     let bytes = fs::read(path).map_err(|error| format!("Не удалось прочитать CRX: {error}"))?;
     if bytes.len() as u64 > MAX_CRX_BYTES {
         return Err("Пакет расширения больше 256 МБ.".to_owned());
     }
     let zip_offset = crx_zip_offset(&bytes)?;
-    let public_key = crx_public_key(&bytes, &id)?;
+    let (id, public_key) = crx_identity(&bytes, expected_id.as_deref())?;
     let root = crate::storage::data_dir()
         .ok_or_else(|| "Каталог данных недоступен.".to_owned())?
         .join("Extensions");
@@ -816,6 +1072,10 @@ pub fn install_crx(path: &Path, suggested_name: &str) -> Result<String, String> 
     if backup.exists() {
         fs::remove_dir_all(backup).ok();
     }
+    PENDING_REMOVALS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(&id);
     Ok(id)
 }
 
@@ -862,22 +1122,30 @@ fn set_manifest_key(path: &Path, public_key: &[u8]) -> Result<(), String> {
         .map_err(|error| format!("Не удалось записать manifest.json: {error}"))
 }
 
+#[cfg(test)]
 fn crx_public_key(bytes: &[u8], expected_id: &str) -> Result<Vec<u8>, String> {
+    crx_identity(bytes, Some(expected_id)).map(|(_, key)| key)
+}
+
+fn crx_identity(bytes: &[u8], expected_id: Option<&str>) -> Result<(String, Vec<u8>), String> {
     if bytes.get(..4) != Some(b"Cr24") || bytes.len() < 16 {
         return Err("Файл не является корректным CRX-пакетом.".to_owned());
     }
     let version = crx_number(bytes, 4)?;
-    let public_keys = match version {
+    let (public_keys, signed_id) = match version {
         2 => {
             let end = 16usize
                 .checked_add(crx_number(bytes, 8)?)
                 .ok_or_else(|| "Некорректный размер ключа CRX.".to_owned())?;
-            vec![
-                bytes
-                    .get(16..end)
-                    .filter(|key| !key.is_empty())
-                    .ok_or_else(|| "В CRX2 отсутствует открытый ключ.".to_owned())?,
-            ]
+            (
+                vec![
+                    bytes
+                        .get(16..end)
+                        .filter(|key| !key.is_empty())
+                        .ok_or_else(|| "В CRX2 отсутствует открытый ключ.".to_owned())?,
+                ],
+                None,
+            )
         }
         3 => {
             let end = 12usize
@@ -900,22 +1168,49 @@ fn crx_public_key(bytes: &[u8], expected_id: &str) -> Result<Vec<u8>, String> {
             if public_keys.is_empty() {
                 return Err("В CRX3 отсутствует открытый ключ.".to_owned());
             }
-            public_keys
+            let signed_id = protobuf_bytes_fields(header, 10000)
+                .ok()
+                .and_then(|entries| entries.into_iter().next())
+                .and_then(|signed_data| protobuf_bytes_fields(signed_data, 1).ok())
+                .and_then(|ids| ids.into_iter().find(|raw| raw.len() == 16))
+                .and_then(encode_extension_id);
+            (public_keys, signed_id)
         }
         _ => return Err("Неподдерживаемая версия CRX-пакета.".to_owned()),
     };
-    let mut actual_ids = Vec::new();
+
+    if let Some(expected_id) = expected_id {
+        let mut actual_ids = Vec::new();
+        for public_key in public_keys {
+            let actual_id = public_key_id(public_key)?;
+            if actual_id == expected_id {
+                return Ok((actual_id, public_key.to_vec()));
+            }
+            actual_ids.push(actual_id);
+        }
+        return Err(format!(
+            "ID открытых ключей CRX ({}) не совпадают с ID установки ({expected_id}).",
+            actual_ids.join(", ")
+        ));
+    }
+
+    let mut parsed = Vec::with_capacity(public_keys.len());
     for public_key in public_keys {
         let actual_id = public_key_id(public_key)?;
-        if actual_id == expected_id {
-            return Ok(public_key.to_vec());
+        if extension_id(&actual_id).is_some() {
+            parsed.push((actual_id, public_key));
         }
-        actual_ids.push(actual_id);
     }
-    Err(format!(
-        "ID открытых ключей CRX ({}) не совпадают с ID установки ({expected_id}).",
-        actual_ids.join(", ")
-    ))
+    if let Some(ref signed_id) = signed_id
+        && let Some((id, key)) = parsed.iter().find(|(id, _)| id == signed_id)
+    {
+        return Ok((id.clone(), key.to_vec()));
+    }
+    parsed
+        .into_iter()
+        .next()
+        .map(|(id, key)| (id, key.to_vec()))
+        .ok_or_else(|| "Не удалось определить идентификатор расширения.".to_owned())
 }
 
 fn crx_number(bytes: &[u8], offset: usize) -> Result<usize, String> {
@@ -1004,13 +1299,20 @@ impl Drop for HashHandle {
     }
 }
 
+fn encode_extension_id(bytes: &[u8]) -> Option<String> {
+    (bytes.len() == 16).then(|| {
+        bytes
+            .iter()
+            .flat_map(|byte| [byte >> 4, byte & 0x0F])
+            .map(|nibble| char::from(b'a' + nibble))
+            .collect()
+    })
+}
+
 fn public_key_id(public_key: &[u8]) -> Result<String, String> {
     let hash = sha256(public_key)?;
-    Ok(hash[..16]
-        .iter()
-        .flat_map(|byte| [byte >> 4, byte & 0x0F])
-        .map(|nibble| char::from(b'a' + nibble))
-        .collect())
+    encode_extension_id(&hash[..16])
+        .ok_or_else(|| "Некорректная длина SHA-256 при вычислении ID.".to_owned())
 }
 
 fn sha256(bytes: &[u8]) -> Result<[u8; 32], String> {
@@ -1154,6 +1456,28 @@ fn tar() -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pb_varint(mut value: u64) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        loop {
+            let mut byte = (value & 0x7F) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            bytes.push(byte);
+            if value == 0 {
+                return bytes;
+            }
+        }
+    }
+
+    fn pb_field(number: u32, value: &[u8]) -> Vec<u8> {
+        let mut bytes = pb_varint(u64::from(number) << 3 | 2);
+        bytes.extend(pb_varint(value.len() as u64));
+        bytes.extend(value);
+        bytes
+    }
 
     fn resolve_name(
         name: &str,
@@ -1345,36 +1669,61 @@ mod tests {
     #[test]
     fn extracts_crx3_public_keys_from_protobuf_headers() {
         const ABC_ID: &str = "lkhibglpipabmpokebebeanofnkocccd";
-        fn varint(mut value: u64) -> Vec<u8> {
-            let mut bytes = Vec::new();
-            loop {
-                let mut byte = (value & 0x7F) as u8;
-                value >>= 7;
-                if value != 0 {
-                    byte |= 0x80;
-                }
-                bytes.push(byte);
-                if value == 0 {
-                    return bytes;
-                }
-            }
-        }
-        fn field(number: u32, value: &[u8]) -> Vec<u8> {
-            let mut bytes = varint(u64::from(number) << 3 | 2);
-            bytes.extend(varint(value.len() as u64));
-            bytes.extend(value);
-            bytes
-        }
-        let proof = field(1, b"abc");
-        let other_proof = field(1, b"other");
-        let mut header = field(2, &other_proof);
-        header.extend(field(2, &proof));
-        header.extend(field(10000, b"signed header"));
+        let proof = pb_field(1, b"abc");
+        let other_proof = pb_field(1, b"other");
+        let mut header = pb_field(2, &other_proof);
+        header.extend(pb_field(2, &proof));
+        header.extend(pb_field(10000, b"signed header"));
         let mut crx = b"Cr24\x03\0\0\0".to_vec();
         crx.extend((header.len() as u32).to_le_bytes());
         crx.extend(header);
         crx.extend(b"PK");
         assert_eq!(crx_public_key(&crx, ABC_ID), Ok(b"abc".to_vec()));
+    }
+
+    #[test]
+    fn extracts_crx2_and_crx3_identity_without_filename_id() {
+        const ABC_ID: &str = "lkhibglpipabmpokebebeanofnkocccd";
+
+        let mut crx2 = b"Cr24\x02\0\0\0".to_vec();
+        crx2.extend((3u32).to_le_bytes());
+        crx2.extend(1u32.to_le_bytes());
+        crx2.extend(b"abc");
+        crx2.extend([0, b'P', b'K']);
+        assert_eq!(
+            crx_identity(&crx2, None),
+            Ok((ABC_ID.to_owned(), b"abc".to_vec()))
+        );
+        assert!(crx_identity(&crx2, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")).is_err());
+
+        // CRX3 without crx_id picks first proof key; CRX3 with signed_header_data.crx_id matches it
+        let proof_abc = pb_field(1, b"abc");
+        let proof_other = pb_field(1, b"other");
+        let mut header_fallback = pb_field(2, &proof_abc);
+        header_fallback.extend(pb_field(2, &proof_other));
+        let mut crx3_fallback = b"Cr24\x03\0\0\0".to_vec();
+        crx3_fallback.extend((header_fallback.len() as u32).to_le_bytes());
+        crx3_fallback.extend(header_fallback);
+        crx3_fallback.extend(b"PK");
+        assert_eq!(
+            crx_identity(&crx3_fallback, None),
+            Ok((ABC_ID.to_owned(), b"abc".to_vec()))
+        );
+
+        let abc_hash = sha256(b"abc").unwrap();
+        let signed_data = pb_field(1, &abc_hash[..16]);
+        let mut header_signed = pb_field(2, &proof_other);
+        header_signed.extend(pb_field(3, &proof_abc));
+        header_signed.extend(pb_field(10000, &signed_data));
+        let mut crx3_signed = b"Cr24\x03\0\0\0".to_vec();
+        crx3_signed.extend((header_signed.len() as u32).to_le_bytes());
+        crx3_signed.extend(header_signed);
+        crx3_signed.extend(b"PK");
+        assert_eq!(
+            crx_identity(&crx3_signed, None),
+            Ok((ABC_ID.to_owned(), b"abc".to_vec()))
+        );
+        assert!(crx_identity(&crx3_signed, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")).is_err());
     }
 
     #[test]
@@ -1474,6 +1823,422 @@ mod tests {
         // Invalid manifest_version is rejected
         fs::write(&manifest_path, "{\"manifest_version\": 1, \"name\": \"Old\"}").unwrap();
         assert!(!is_valid_extension_dir(&temp));
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn latest_version_dir_picks_highest_numeric_segments_with_manifest() {
+        let temp = std::env::temp_dir().join(format!(
+            "kockers-ext-version-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp);
+        for version in ["1.2.0_0", "1.10.0_0", "1.10.0_2", "9.9.9_missing", "invalid"] {
+            let dir = temp.join(version);
+            fs::create_dir_all(&dir).unwrap();
+            if version != "9.9.9_missing" && version != "invalid" {
+                fs::write(dir.join("manifest.json"), "{}").unwrap();
+            }
+        }
+        let latest = latest_version_dir(&temp).unwrap();
+        assert_eq!(latest.file_name().and_then(|n| n.to_str()), Some("1.10.0_2"));
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn scan_extensions_merges_managed_and_profile_filters_components_and_pending() {
+        let temp = std::env::temp_dir().join(format!(
+            "kockers-ext-scan-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp);
+        let managed_root = temp.join("Extensions");
+        let profile_dir = temp.join("CEF").join("Default");
+        let profile_root = profile_dir.join("Extensions");
+
+        let managed_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let store_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let component_id = "cccccccccccccccccccccccccccccccc";
+        let pending_id = "dddddddddddddddddddddddddddddddd";
+
+        fs::create_dir_all(managed_root.join(managed_id)).unwrap();
+        fs::write(
+            managed_root.join(managed_id).join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Alpha Managed","version":"1.0","description":"Managed ext"}"#,
+        )
+        .unwrap();
+
+        fs::create_dir_all(managed_root.join(pending_id)).unwrap();
+        fs::write(
+            managed_root.join(pending_id).join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Pending Removal"}"#,
+        )
+        .unwrap();
+
+        // Duplicate ID in profile_root should be overridden by managed_root
+        fs::create_dir_all(profile_root.join(managed_id).join("2.0_0")).unwrap();
+        fs::write(
+            profile_root.join(managed_id).join("2.0_0").join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Shadowed Profile"}"#,
+        )
+        .unwrap();
+
+        let store_ver = profile_root.join(store_id).join("3.4_1");
+        fs::create_dir_all(store_ver.join("_locales").join("en")).unwrap();
+        fs::write(
+            store_ver.join("manifest.json"),
+            r#"{"manifest_version":3,"default_locale":"en","name":"Beta Store","version":"3.4","description":"__MSG_extDesc__"}"#,
+        )
+        .unwrap();
+        fs::write(
+            store_ver.join("_locales").join("en").join("messages.json"),
+            r#"{"extDesc":{"message":"Store description"}}"#,
+        )
+        .unwrap();
+
+        fs::create_dir_all(profile_root.join(component_id).join("1.0_0")).unwrap();
+        fs::write(
+            profile_root.join(component_id).join("1.0_0").join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Built-in Component"}"#,
+        )
+        .unwrap();
+
+        fs::write(
+            profile_dir.join("Preferences"),
+            format!(
+                r#"{{"extensions":{{"settings":{{"{component_id}":{{"location":5}},"{store_id}":{{"location":1}}}}}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let pinned = HashSet::from([store_id.to_owned()]);
+        let pending = HashSet::from([pending_id.to_owned()]);
+        let found = scan_extensions_in(&managed_root, Some(&profile_root), &pinned, &pending);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].id, managed_id);
+        assert_eq!(found[0].version.as_deref(), Some("1.0"));
+        assert_eq!(found[0].description.as_deref(), Some("Managed ext"));
+        assert!(!found[0].pinned);
+
+        assert_eq!(found[1].id, store_id);
+        assert_eq!(found[1].version.as_deref(), Some("3.4"));
+        assert_eq!(found[1].description.as_deref(), Some("Store description"));
+        assert!(found[1].pinned);
+
+        // Pinning works for profile extension too
+        set_pinned_in(&managed_root, Some(&profile_root), &pending, store_id, false).unwrap();
+        assert!(read_pinned(&managed_root).is_empty());
+
+        // Uninstall validates ID and cleans up
+        let mut pending_mut = pending;
+        assert!(uninstall_extension_in(&managed_root, Some(&profile_root), "bad_id", &mut pending_mut).is_err());
+        assert!(uninstall_extension_in(&managed_root, Some(&profile_root), "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", &mut pending_mut).is_err());
+        assert_eq!(
+            uninstall_extension_in(&managed_root, Some(&profile_root), store_id, &mut pending_mut),
+            Ok(true)
+        );
+        assert!(pending_mut.contains(store_id));
+        apply_pending_removals_in(&managed_root, Some(&profile_root), &mut pending_mut);
+        assert!(!profile_root.join(store_id).exists());
+        assert!(pending_mut.is_empty());
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn uninstall_extension_rejects_traversal_removes_managed_cleans_pinned_and_queues_profile() {
+        let temp = std::env::temp_dir().join(format!(
+            "kockers-ext-uninstall-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp);
+        let managed_root = temp.join("Extensions");
+        let profile_root = temp.join("CEF").join("Default").join("Extensions");
+
+        let managed_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let kept_pinned_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let profile_id = "cccccccccccccccccccccccccccccccc";
+        let upper_managed_id = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+        fs::create_dir_all(managed_root.join(managed_id)).unwrap();
+        fs::write(
+            managed_root.join(managed_id).join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Managed"}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(managed_root.join(kept_pinned_id)).unwrap();
+        fs::write(
+            managed_root.join(kept_pinned_id).join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Kept"}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(profile_root.join(profile_id).join("1.0_0")).unwrap();
+        fs::write(
+            profile_root.join(profile_id).join("1.0_0").join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Profile"}"#,
+        )
+        .unwrap();
+        write_pinned(
+            &managed_root,
+            &HashSet::from([
+                managed_id.to_owned(),
+                kept_pinned_id.to_owned(),
+                profile_id.to_owned(),
+            ]),
+        )
+        .unwrap();
+
+        let mut pending = HashSet::new();
+        for invalid in [
+            "",
+            "../foo",
+            "..\\foo",
+            "../aaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_1",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        ] {
+            assert!(
+                uninstall_extension_in(&managed_root, Some(&profile_root), invalid, &mut pending)
+                    .is_err(),
+                "expected invalid id `{invalid}` to be rejected"
+            );
+        }
+        assert!(
+            uninstall_extension_in(
+                &managed_root,
+                Some(&profile_root),
+                "dddddddddddddddddddddddddddddddd",
+                &mut pending
+            )
+            .is_err()
+        );
+        assert!(pending.is_empty());
+
+        // Uninstall managed extension using uppercase ID: deletes managed dir, cleans pinned, queues pending
+        assert_eq!(
+            uninstall_extension_in(
+                &managed_root,
+                Some(&profile_root),
+                upper_managed_id,
+                &mut pending
+            ),
+            Ok(true)
+        );
+        assert!(!managed_root.join(managed_id).exists());
+        assert!(pending.contains(managed_id));
+        let pinned_after_managed = read_pinned(&managed_root);
+        assert!(!pinned_after_managed.contains(managed_id));
+        assert!(pinned_after_managed.contains(kept_pinned_id));
+        assert!(pinned_after_managed.contains(profile_id));
+
+        // Uninstall profile extension: keeps profile dir until shutdown, cleans pinned, queues pending
+        assert_eq!(
+            uninstall_extension_in(&managed_root, Some(&profile_root), profile_id, &mut pending),
+            Ok(true)
+        );
+        assert!(profile_root.join(profile_id).exists());
+        assert!(pending.contains(profile_id));
+        let pinned_after_profile = read_pinned(&managed_root);
+        assert_eq!(pinned_after_profile, HashSet::from([kept_pinned_id.to_owned()]));
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn apply_pending_removals_deletes_managed_and_profile_and_clears_set() {
+        let temp = std::env::temp_dir().join(format!(
+            "kockers-ext-pending-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp);
+        let managed_root = temp.join("Extensions");
+        let profile_root = temp.join("CEF").join("Default").join("Extensions");
+
+        let both_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let profile_only_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let missing_id = "cccccccccccccccccccccccccccccccc";
+        let kept_id = "dddddddddddddddddddddddddddddddd";
+
+        fs::create_dir_all(managed_root.join(both_id)).unwrap();
+        fs::write(managed_root.join(both_id).join("manifest.json"), "{}").unwrap();
+        fs::create_dir_all(profile_root.join(both_id).join("1.0_0")).unwrap();
+        fs::create_dir_all(profile_root.join(profile_only_id).join("2.0_0")).unwrap();
+        fs::create_dir_all(managed_root.join(kept_id)).unwrap();
+        fs::write(managed_root.join(kept_id).join("manifest.json"), "{}").unwrap();
+
+        let mut pending = HashSet::from([
+            both_id.to_owned(),
+            profile_only_id.to_owned(),
+            missing_id.to_owned(),
+        ]);
+        apply_pending_removals_in(&managed_root, Some(&profile_root), &mut pending);
+
+        assert!(pending.is_empty());
+        assert!(!managed_root.join(both_id).exists());
+        assert!(!profile_root.join(both_id).exists());
+        assert!(!profile_root.join(profile_only_id).exists());
+        assert!(managed_root.join(kept_id).exists());
+
+        // Also works with profile_root = None
+        let mut pending_managed_only = HashSet::from([kept_id.to_owned()]);
+        apply_pending_removals_in(&managed_root, None, &mut pending_managed_only);
+        assert!(pending_managed_only.is_empty());
+        assert!(!managed_root.join(kept_id).exists());
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn latest_version_dir_handles_edge_cases() {
+        let temp = std::env::temp_dir().join(format!(
+            "kockers-ext-version-edge-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp);
+
+        // Non-existent and empty directories return None
+        assert!(latest_version_dir(&temp).is_none());
+        fs::create_dir_all(&temp).unwrap();
+        assert!(latest_version_dir(&temp).is_none());
+
+        // Regular file with high version name and dirs without manifest or malformed segments are skipped
+        fs::write(temp.join("99.0.0_0"), "not a dir").unwrap();
+        for invalid in ["1..0", "_1", "1.0_", "v5.0.0_0", "10.0.0_0"] {
+            let dir = temp.join(invalid);
+            fs::create_dir_all(&dir).unwrap();
+            if invalid != "10.0.0_0" {
+                fs::write(dir.join("manifest.json"), "{}").unwrap();
+            }
+        }
+        assert!(latest_version_dir(&temp).is_none());
+
+        for valid in ["1.2.0_0", "1.10.0_0", "2.0_0"] {
+            let dir = temp.join(valid);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("manifest.json"), "{}").unwrap();
+        }
+        let latest = latest_version_dir(&temp).unwrap();
+        assert_eq!(latest.file_name().and_then(|n| n.to_str()), Some("2.0_0"));
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn set_pinned_validates_existence_pending_and_supports_both_roots() {
+        let temp = std::env::temp_dir().join(format!(
+            "kockers-ext-pin-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp);
+        let managed_root = temp.join("Extensions");
+        let profile_root = temp.join("CEF").join("Default").join("Extensions");
+
+        let managed_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let profile_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let pending_id = "cccccccccccccccccccccccccccccccc";
+
+        fs::create_dir_all(managed_root.join(managed_id)).unwrap();
+        fs::write(managed_root.join(managed_id).join("manifest.json"), "{}").unwrap();
+        fs::create_dir_all(profile_root.join(profile_id).join("1.2_0")).unwrap();
+        fs::write(
+            profile_root.join(profile_id).join("1.2_0").join("manifest.json"),
+            "{}",
+        )
+        .unwrap();
+        fs::create_dir_all(managed_root.join(pending_id)).unwrap();
+        fs::write(managed_root.join(pending_id).join("manifest.json"), "{}").unwrap();
+
+        let pending = HashSet::from([pending_id.to_owned()]);
+
+        assert!(set_pinned_in(&managed_root, Some(&profile_root), &pending, "../foo", true).is_err());
+        assert!(
+            set_pinned_in(
+                &managed_root,
+                Some(&profile_root),
+                &pending,
+                "dddddddddddddddddddddddddddddddd",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            set_pinned_in(&managed_root, Some(&profile_root), &pending, pending_id, true).is_err()
+        );
+
+        set_pinned_in(&managed_root, Some(&profile_root), &pending, managed_id, true).unwrap();
+        set_pinned_in(&managed_root, Some(&profile_root), &pending, profile_id, true).unwrap();
+        assert_eq!(
+            read_pinned(&managed_root),
+            HashSet::from([managed_id.to_owned(), profile_id.to_owned()])
+        );
+
+        set_pinned_in(&managed_root, Some(&profile_root), &pending, managed_id, false).unwrap();
+        assert_eq!(
+            read_pinned(&managed_root),
+            HashSet::from([profile_id.to_owned()])
+        );
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn localized_description_and_component_extension_filtering_work() {
+        let resolved_ru = localized_manifest_text_with(
+            "__MSG_extDesc__",
+            Some("en"),
+            "ru",
+            |locale, key| match (locale, key) {
+                ("ru", "extDesc") => Some("Описание расширения".to_owned()),
+                ("en", "extDesc") => Some("Extension description".to_owned()),
+                _ => None,
+            },
+        );
+        assert_eq!(resolved_ru.as_deref(), Some("Описание расширения"));
+
+        let fallback_en = localized_manifest_text_with(
+            "__MSG_extDesc__",
+            Some("en"),
+            "ru",
+            |locale, key| match (locale, key) {
+                ("en", "extDesc") => Some("Fallback description".to_owned()),
+                _ => None,
+            },
+        );
+        assert_eq!(fallback_en.as_deref(), Some("Fallback description"));
+
+        let missing = localized_manifest_text_with("__MSG_missing__", Some("en"), "ru", |_, _| {
+            Some("   ".to_owned())
+        });
+        assert!(missing.is_none());
+        assert_eq!(
+            localized_manifest_text_with("Plain text", Some("en"), "ru", |_, _| None).as_deref(),
+            Some("Plain text")
+        );
+        assert!(localized_manifest_text_with("   ", Some("en"), "ru", |_, _| None).is_none());
+
+        let temp = std::env::temp_dir().join(format!(
+            "kockers-ext-component-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).unwrap();
+        let prefs_path = temp.join("Preferences");
+        assert!(component_extension_ids(&prefs_path).is_empty());
+
+        fs::write(
+            &prefs_path,
+            r#"{"extensions":{"settings":{"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA":{"location":5},"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb":{"location":10},"cccccccccccccccccccccccccccccccc":{"location":1},"dddddddddddddddddddddddddddddddd":{"location":4}}}}"#,
+        )
+        .unwrap();
+        let components = component_extension_ids(&prefs_path);
+        assert_eq!(
+            components,
+            HashSet::from([
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+            ])
+        );
 
         let _ = fs::remove_dir_all(&temp);
     }

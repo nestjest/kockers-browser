@@ -87,6 +87,7 @@ pub fn run(main_args: &MainArgs, command_line: &CommandLine, sandbox_info: *mut 
     run_message_loop();
     platform::clear_image_cache();
     shutdown();
+    crate::extensions::apply_pending_removals();
     crate::extensions::restart_if_requested();
     0
 }

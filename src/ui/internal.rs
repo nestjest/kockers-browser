@@ -1,7 +1,12 @@
 use super::pages::{LOGO_LIGHT_SVG, LOGO_SVG, data_url, escape_html};
-use crate::storage::{self, Accent, Language, Preferences, Theme};
-use cef::{CefString, base64_encode};
+use crate::{
+    extensions::{ExtensionInfo, encode_base64},
+    storage::{self, Accent, Language, Preferences, Theme},
+};
 use std::{fs, path::Path};
+
+const EXTENSION_ICON_PATH: &str = "M20.5 11H19V7c0-1.1-.9-2-2-2h-4V3.5C13 2.12 11.88 1 10.5 1S8 2.12 8 3.5V5H4c-1.1 0-1.99.9-1.99 2v3.8H3.5c1.49 0 2.7 1.21 2.7 2.7s-1.21 2.7-2.7 2.7H2V20c0 1.1.9 2 2 2h3.8v-1.5c0-1.49 1.21-2.7 2.7-2.7 1.49 0 2.7 1.21 2.7 2.7V22H17c1.1 0 2-.9 2-2v-4h1.5c1.38 0 2.5-1.12 2.5-2.5S21.88 11 20.5 11z";
+const MAX_EXTENSION_ICON_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Section {
@@ -21,6 +26,7 @@ pub enum Section {
 pub enum InternalPage {
     Profile,
     Settings(Section),
+    Extensions,
     History,
 }
 
@@ -34,6 +40,7 @@ impl InternalPage {
         let html = match self {
             Self::Profile => profile_html(preferences),
             Self::Settings(section) => settings_html(section, preferences),
+            Self::Extensions => extensions_html(preferences),
             Self::History => history_html(preferences),
         };
         data_url(&html)
@@ -82,13 +89,15 @@ select,input[type=text],input[type=url],textarea{{border:1px solid var(--line);b
 .btn{{border:1px solid var(--line);background:var(--raised);border-radius:9999px;min-height:40px;padding:8px 16px;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:8px;transition:background .12s linear}}.btn:hover{{background:var(--hover)}}.btn.primary{{background:var(--accent);border-color:var(--accent);color:white}}.btn.danger{{color:#b04d47}}.actions{{display:flex;gap:12px;flex-wrap:wrap}}.note{{padding:16px 20px;color:var(--muted);font-size:12px}}
 .profile-banner{{height:210px;background:linear-gradient(125deg,var(--accent),var(--raised));background-size:cover;background-position:center;border-radius:16px 16px 0 0}}.avatar{{width:112px;height:112px;border-radius:50%;margin:-56px 0 16px 24px;border:5px solid var(--surface);background:var(--hover) center/cover;display:grid;place-items:center;font-size:36px;font-weight:600}}.profile-body{{padding:0 24px 24px}}.profile-name{{font-size:23px;font-weight:600;margin:0 0 4px}}.profile-description{{white-space:pre-wrap;color:var(--muted);margin:0 0 20px}}.field{{display:grid;gap:8px;margin-bottom:16px}}.field span{{color:var(--muted);font-size:12px}}
 .history-tools{{display:flex;gap:12px;margin-bottom:16px}}.history-tools input{{flex:1}}.history-entry{{display:grid;grid-template-columns:112px minmax(0,1fr) 40px;align-items:center;gap:16px;padding:12px 20px;border-bottom:1px solid var(--line)}}.history-entry:last-child{{border:0}}.history-time{{color:var(--muted);font-size:12px}}.history-link{{text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}.history-url{{display:block;color:var(--muted);font-size:11px;margin-top:4px;overflow:hidden;text-overflow:ellipsis}}.icon-button{{width:36px;height:36px;display:grid;place-items:center;border:0;background:transparent;color:var(--muted);border-radius:9999px;padding:0}}.icon-button:hover{{background:var(--hover);color:var(--text)}}.empty{{text-align:center;color:var(--muted);padding:56px 24px}}
+.ext-row{{align-items:flex-start}}.ext-main{{display:flex;align-items:flex-start;gap:16px;min-width:0;flex:1}}.ext-icon{{width:36px;height:36px;border-radius:8px;flex:none;display:grid;place-items:center;background:color-mix(in srgb,var(--accent) 14%,var(--hover));color:var(--accent);overflow:hidden}}.ext-icon img{{width:100%;height:100%;object-fit:cover;display:block}}.ext-meta{{min-width:0;flex:1}}.ext-title{{display:flex;align-items:center;gap:8px;flex-wrap:wrap}}.ext-badge{{display:inline-flex;align-items:center;padding:4px 8px;border-radius:9999px;background:var(--hover);color:var(--muted);font-size:12px;line-height:1;font-weight:500}}.ext-id{{display:block;color:var(--muted);font-size:12px;margin-top:4px;font-family:Consolas,"Cascadia Mono",monospace;word-break:break-all}}.ext-actions{{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end;flex-shrink:0}}
 @keyframes page-in{{from{{opacity:0}}to{{opacity:1}}}}
-@media(max-width:850px){{.shell{{grid-template-columns:1fr;padding:24px 16px}}.sidebar{{position:static}}.nav{{grid-template-columns:repeat(2,minmax(0,1fr))}}.brand{{margin-bottom:16px}}}}
+@media(max-width:850px){{.shell{{grid-template-columns:1fr;padding:24px 16px}}.sidebar{{position:static}}.nav{{grid-template-columns:repeat(2,minmax(0,1fr))}}.brand{{margin-bottom:16px}}.ext-row{{flex-direction:column;align-items:stretch}}.ext-actions{{justify-content:flex-end}}}}
 @media(prefers-reduced-motion:reduce){{main{{animation:none}}*{{transition:none!important}}}}
 </style></head><body>{}<script>
 function action(path,params={{}}){{const query=new URLSearchParams(params).toString();location.href='kockers-action:'+path+(query?'?'+query:'');}}
 function setting(key,value){{action('settings/set',{{key,value}});}}
 function saveProfile(event){{event.preventDefault();action('profile/save',{{nickname:document.getElementById('nickname').value,description:document.getElementById('description').value}});}}
+document.addEventListener('click',event=>{{const target=event.target.closest('[data-ext-action]');if(target){{action(target.dataset.extAction,{{id:target.dataset.extId||''}});}}}});
 const historySearch=document.getElementById('history-search');if(historySearch){{historySearch.addEventListener('input',()=>{{const query=historySearch.value.toLowerCase();document.querySelectorAll('.history-entry').forEach(entry=>entry.hidden=!entry.dataset.search.includes(query));}});}}
 document.querySelectorAll('[data-time]').forEach(element=>{{const date=new Date(Number(element.dataset.time)*1000);element.textContent=date.toLocaleString(undefined,{{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}});element.title=date.toLocaleString();}});
 requestAnimationFrame(()=>requestAnimationFrame(()=>console.log('__kockers_first_paint__')));
@@ -185,6 +194,13 @@ fn sidebar(language: Language, active: &str, dark: bool) -> String {
             "Сбросить настройки",
             "Reset settings",
             "M12 5V2L8 6l4 4V7c3.31 0 6 2.69 6 6 0 2.97-2.17 5.43-5 5.91v2.02c3.95-.49 7-3.85 7-7.93 0-4.42-3.58-8-8-8zm-6 8c0-1.66.67-3.16 1.76-4.24L6.34 7.34C4.9 8.79 4 10.79 4 13c0 4.08 3.05 7.44 7 7.93v-2.02c-2.83-.48-5-2.94-5-5.91z",
+        ),
+        (
+            "extensions",
+            "extensions",
+            "Расширения",
+            "Extensions",
+            EXTENSION_ICON_PATH,
         ),
         (
             "history",
@@ -665,6 +681,94 @@ fn profile_html(preferences: &Preferences) -> String {
     )
 }
 
+fn extensions_html(preferences: &Preferences) -> String {
+    let extensions = crate::extensions::installed_extensions();
+    extensions_html_with(preferences, &extensions)
+}
+
+fn extensions_html_with(preferences: &Preferences, extensions: &[ExtensionInfo]) -> String {
+    let language = preferences.language;
+    let mut list = String::new();
+    for extension in extensions {
+        let icon = extension
+            .icon_path
+            .as_deref()
+            .and_then(image_data_uri)
+            .map(|uri| format!(r#"<img src="{uri}" alt="">"#))
+            .unwrap_or_else(|| {
+                format!(
+                    r#"<svg class="icon" viewBox="0 0 24 24"><path d="{EXTENSION_ICON_PATH}"/></svg>"#
+                )
+            });
+        let version = extension
+            .version
+            .as_deref()
+            .map(|value| format!(r#"<span class="ext-badge">v{}</span>"#, escape_html(value)))
+            .unwrap_or_default();
+        let description = extension
+            .description
+            .as_deref()
+            .map(|value| format!(r#"<span class="hint">{}</span>"#, escape_html(value)))
+            .unwrap_or_default();
+        let id_escaped = escape_html(&extension.id);
+        let open_button = if extension.options_url.is_some() || extension.popup_url.is_some() {
+            format!(
+                r#"<button class="btn" type="button" data-ext-action="extensions/open" data-ext-id="{id_escaped}">{}</button>"#,
+                tr(language, "Открыть", "Open")
+            )
+        } else {
+            String::new()
+        };
+        let pin_label = if extension.pinned {
+            tr(language, "Открепить", "Unpin")
+        } else {
+            tr(language, "Закрепить", "Pin")
+        };
+        list.push_str(&format!(
+            r#"<div class="row ext-row"><div class="ext-main"><div class="ext-icon">{icon}</div><div class="ext-meta"><div class="ext-title"><span class="label">{}</span>{version}</div>{description}<span class="ext-id">{id_escaped}</span></div></div><div class="ext-actions">{open_button}<button class="btn" type="button" data-ext-action="extensions/pin" data-ext-id="{id_escaped}">{pin_label}</button><button class="btn danger" type="button" data-ext-action="extensions/remove" data-ext-id="{id_escaped}">{}</button></div></div>"#,
+            escape_html(&extension.name),
+            tr(language, "Удалить", "Remove"),
+        ));
+    }
+    if list.is_empty() {
+        list = format!(
+            r#"<div class="empty">{}</div>"#,
+            tr(
+                language,
+                "Нет установленных расширений. Установите из Интернет-магазина Chrome или из локального файла .crx.",
+                "No extensions installed yet. Install one from the Chrome Web Store or from a local .crx file."
+            )
+        );
+    }
+    let actions_card = format!(
+        r#"<section class="card"><div class="row"><div><span class="label">{}</span><span class="hint">{}</span></div><div class="actions"><button class="btn" type="button" onclick="action('extensions/install-crx')">{}</button><button class="btn primary" type="button" onclick="action('extensions/store')">{}</button></div></div></section>"#,
+        tr(language, "Добавить расширение", "Add an extension"),
+        tr(
+            language,
+            "Устанавливайте расширения из Chrome Web Store или из локального пакета .crx.",
+            "Install extensions from the Chrome Web Store or a local .crx package."
+        ),
+        tr(language, "Установить из .crx", "Install from .crx"),
+        tr(language, "Интернет-магазин Chrome", "Chrome Web Store"),
+    );
+    let body = format!(
+        r#"<div class="shell">{}<main><header class="heading"><h1>{}</h1><p class="subtitle">{}</p></header>{actions_card}<section class="card">{list}</section></main></div>"#,
+        sidebar(language, "extensions", preferences.theme == Theme::Dark),
+        tr(language, "Расширения", "Extensions"),
+        tr(
+            language,
+            "Управление установленными расширениями внутри Kockers",
+            "Manage installed extensions natively inside Kockers"
+        ),
+    );
+    document(
+        language,
+        tr(language, "Расширения", "Extensions"),
+        &body,
+        preferences,
+    )
+}
+
 fn history_html(preferences: &Preferences) -> String {
     let language = preferences.language;
     let mut entries = storage::load_history();
@@ -779,20 +883,28 @@ fn image_data(path: &str) -> Option<String> {
     if path.is_empty() {
         return None;
     }
-    let bytes = fs::read(Path::new(path)).ok()?;
-    let mime = match Path::new(path)
-        .extension()?
-        .to_str()?
-        .to_ascii_lowercase()
-        .as_str()
-    {
+    image_data_uri_limited(Path::new(path), u64::MAX)
+}
+
+fn image_data_uri(path: &Path) -> Option<String> {
+    image_data_uri_limited(path, MAX_EXTENSION_ICON_BYTES)
+}
+
+fn image_data_uri_limited(path: &Path, max_bytes: u64) -> Option<String> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > max_bytes {
+        return None;
+    }
+    let mime = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
         "gif" => "image/gif",
+        "ico" => "image/x-icon",
         _ => return None,
     };
-    let encoded = CefString::from(&base64_encode(Some(&bytes))).to_string();
+    let bytes = fs::read(path).ok()?;
+    let encoded = encode_base64(&bytes);
     Some(format!("data:{mime};base64,{encoded}"))
 }
 
@@ -825,5 +937,138 @@ mod tests {
         prefs.language = Language::Russian;
         let reset_ru = settings_html(Section::Reset, &prefs);
         assert!(reset_ru.contains("Сбросить настройки браузера?"));
+    }
+
+    #[test]
+    fn extensions_page_escapes_fields_encodes_icons_and_respects_actions() {
+        let temp = std::env::temp_dir().join(format!(
+            "kockers-ui-ext-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).unwrap();
+        let icon_file = temp.join("icon.png");
+        fs::write(&icon_file, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let prefs = Preferences {
+            language: Language::English,
+            theme: Theme::Light,
+            ..Preferences::default()
+        };
+        let empty = extensions_html_with(&prefs, &[]);
+        assert!(empty.contains("Chrome Web Store"));
+        assert!(empty.contains("Install from .crx"));
+        assert!(empty.contains("No extensions installed yet"));
+        assert!(!empty.contains("border-left"));
+        assert!(!empty.contains("border-right"));
+
+        let items = vec![
+            ExtensionInfo {
+                id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                name: "<script>alert(1)</script>".to_owned(),
+                version: Some("1.2\"3".to_owned()),
+                description: Some("Desc & <tag>".to_owned()),
+                pinned: true,
+                popup_url: Some("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/popup.html".to_owned()),
+                options_url: None,
+                icon_path: Some(icon_file.clone()),
+            },
+            ExtensionInfo {
+                id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                name: "No UI".to_owned(),
+                version: None,
+                description: None,
+                pinned: false,
+                popup_url: None,
+                options_url: None,
+                icon_path: None,
+            },
+        ];
+        let html = extensions_html_with(&prefs, &items);
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(html.contains("v1.2&quot;3"));
+        assert!(html.contains("Desc &amp; &lt;tag&gt;"));
+        assert!(html.contains("data:image/png;base64,"));
+        assert!(html.contains(r#"data-ext-action="extensions/open" data-ext-id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa""#));
+        assert!(!html.contains(r#"data-ext-action="extensions/open" data-ext-id="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb""#));
+        assert!(html.contains("Unpin"));
+        assert!(html.contains("Pin"));
+        assert!(html.contains("Remove"));
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn extensions_page_localizes_ru_escapes_all_xss_chars_and_validates_icons() {
+        let temp = std::env::temp_dir().join(format!(
+            "kockers-ui-ext-ru-xss-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).unwrap();
+
+        let ico_file = temp.join("icon.ico");
+        fs::write(&ico_file, b"\x00\x00\x01\x00").unwrap();
+        let svg_file = temp.join("icon.svg");
+        fs::write(&svg_file, b"<svg/>").unwrap();
+        let big_file = temp.join("big.png");
+        fs::write(&big_file, vec![0u8; 64]).unwrap();
+
+        assert!(image_data_uri_limited(&ico_file, 1024).is_some_and(|u| u.starts_with("data:image/x-icon;base64,")));
+        assert!(image_data_uri_limited(&svg_file, 1024).is_none());
+        assert!(image_data_uri_limited(&big_file, 32).is_none());
+        assert!(image_data_uri_limited(&temp, 1024).is_none());
+
+        let prefs_ru = Preferences {
+            language: Language::Russian,
+            theme: Theme::Dark,
+            ..Preferences::default()
+        };
+        let empty_ru = extensions_html_with(&prefs_ru, &[]);
+        assert!(empty_ru.contains("Расширения"));
+        assert!(empty_ru.contains("Установить из .crx"));
+        assert!(empty_ru.contains("Интернет-магазин Chrome"));
+        assert!(empty_ru.contains("Нет установленных расширений"));
+        assert!(empty_ru.contains("open/extensions"));
+        assert!(!empty_ru.contains("border-left"));
+        assert!(!empty_ru.contains("border-right"));
+
+        let items = vec![
+            ExtensionInfo {
+                id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                name: "<script>'a' & \"b\"</script>".to_owned(),
+                version: Some("1.0'\"&<v>".to_owned()),
+                description: Some("Desc 'quote' & \"dbl\" <img src=x>".to_owned()),
+                pinned: true,
+                popup_url: None,
+                options_url: Some("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/options.html".to_owned()),
+                icon_path: Some(ico_file),
+            },
+            ExtensionInfo {
+                id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                name: "Unpinned".to_owned(),
+                version: None,
+                description: None,
+                pinned: false,
+                popup_url: None,
+                options_url: None,
+                icon_path: Some(svg_file),
+            },
+        ];
+        let html_ru = extensions_html_with(&prefs_ru, &items);
+        assert!(html_ru.contains("&lt;script&gt;&#39;a&#39; &amp; &quot;b&quot;&lt;/script&gt;"));
+        assert!(!html_ru.contains("<script>'a'"));
+        assert!(html_ru.contains("v1.0&#39;&quot;&amp;&lt;v&gt;"));
+        assert!(html_ru.contains("Desc &#39;quote&#39; &amp; &quot;dbl&quot; &lt;img src=x&gt;"));
+        assert!(html_ru.contains("data:image/x-icon;base64,"));
+        assert!(html_ru.contains("Открыть"));
+        assert!(html_ru.contains("Открепить"));
+        assert!(html_ru.contains("Закрепить"));
+        assert!(html_ru.contains("Удалить"));
+        assert!(html_ru.contains(r#"data-ext-action="extensions/open" data-ext-id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa""#));
+        assert!(!html_ru.contains(r#"data-ext-action="extensions/open" data-ext-id="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb""#));
+
+        let _ = fs::remove_dir_all(&temp);
     }
 }
